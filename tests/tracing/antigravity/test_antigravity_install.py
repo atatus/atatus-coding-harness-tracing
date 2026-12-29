@@ -262,6 +262,93 @@ class TestForeignKeysPreserved:
         assert _ac.HOOK_NAME not in data
 
 
+_HANDLER = {"type": "command", "command": "/usr/bin/foo"}
+_GROUP = {"matcher": "", "hooks": [_HANDLER]}
+
+
+class TestInvalidForeignHookWarning:
+    """Expected verdicts were taken from `agy plugin validate` on 1.4.10 and 1.6.4."""
+
+    def _install_beside(self, settings_file, monkeypatch, capsys, foreign):
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
+        settings_file.write_text(json.dumps(foreign))
+        _mock_prompts(monkeypatch)
+        install()
+        return json.loads(settings_file.read_text()), capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "foreign, location",
+        [
+            ({"hooks": {"PreToolUse": [_GROUP], "Stop": [_GROUP]}}, 'hook "hooks": Stop[0]'),
+            ({"other": {"SessionStart": [_GROUP]}}, 'hook "other": SessionStart[0]'),
+            ({"other": {"PreInvocation": [_GROUP]}}, 'hook "other": PreInvocation[0]'),
+            ({"other": {"PostInvocation": [_HANDLER, _GROUP]}}, 'hook "other": PostInvocation[1]'),
+            ({"other": {"enabled": False, "Stop": [_GROUP]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": [{"type": "command", "command": ""}]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": [{"type": "command", "command": 5}]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": ["/usr/bin/foo"]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": [None]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": _HANDLER}}, 'hook "other": Stop'),
+            ({"other": {"Stop": [{"type": "http", "url": "http://localhost"}]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": [{**_HANDLER, "model": "fast"}]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": [{**_HANDLER, "prompt": "check"}]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": [{**_HANDLER, "type": "prompt"}]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": [{**_HANDLER, "timeout": "30"}]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": [{**_HANDLER, "timeout": 30.0}]}}, 'hook "other": Stop[0]'),
+            ({"other": {"Stop": [{**_HANDLER, "timeout": True}]}}, 'hook "other": Stop[0]'),
+            ({"other": {"PreToolUse": [{"hooks": [{"type": "command"}]}]}}, 'hook "other": PreToolUse[0].hooks[0]'),
+            ({"other": {"PostToolUse": [{"hooks": _HANDLER}]}}, 'hook "other": PostToolUse[0]'),
+            ({"other": {"PreToolUse": [{**_GROUP, "matcher": 1}]}}, 'hook "other": PreToolUse[0]'),
+            ({"other": {"PreToolUse": ["/usr/bin/foo"]}}, 'hook "other": PreToolUse[0]'),
+            ({"other": {"enabled": "yes", "Stop": [_HANDLER]}}, 'hook "other": enabled'),
+            ({"$schema": "https://example.com/hooks.json"}, 'hook "$schema"'),
+            ({"version": 1}, 'hook "version"'),
+        ],
+    )
+    def test_warns_with_location_and_still_installs(self, settings_file, monkeypatch, capsys, foreign, location):
+        data, stderr = self._install_beside(settings_file, monkeypatch, capsys, foreign)
+
+        assert location in stderr
+        assert str(settings_file) in stderr
+        assert set(data.pop(_ac.HOOK_NAME)) == {"PreInvocation", "Stop"}
+        assert data == foreign
+
+    @pytest.mark.parametrize(
+        "foreign",
+        [
+            {"other": {"PreToolUse": [_GROUP], "PostToolUse": [_GROUP]}},
+            {"other": {"PreToolUse": [_HANDLER]}},
+            {"other": {"PreToolUse": [None, {"matcher": None, "hooks": None}]}},
+            {"other": {"SessionStart": [_HANDLER], "Stop": [_HANDLER]}},
+            {"other": {"Stop": [{"command": "/usr/bin/foo"}]}},
+            {"other": {"Stop": [{"type": None, "command": "/usr/bin/foo", "timeout": None}]}},
+            {"other": {"Stop": [{"type": "prompt", "prompt": "check", "model": "flash"}]}},
+            {"other": {"Stop": [{**_HANDLER, "unknown": 1}]}},
+            {"other": {"Stop": None, "PostInvocation": []}},
+            {"other": {"UserPromptSubmit": [_GROUP], "description": "text"}},
+            {"other": {"enabled": None, "Stop": [_HANDLER]}},
+            {"other": None, "empty": {}},
+        ],
+    )
+    def test_silent_when_antigravity_accepts_the_file(self, settings_file, monkeypatch, capsys, foreign):
+        _, stderr = self._install_beside(settings_file, monkeypatch, capsys, foreign)
+
+        assert stderr == ""
+
+    def test_reports_every_invalid_hook(self, settings_file, monkeypatch, capsys):
+        foreign = {"first": {"Stop": [_GROUP]}, "second": {"SessionStart": [_GROUP]}}
+        _, stderr = self._install_beside(settings_file, monkeypatch, capsys, foreign)
+
+        assert 'hook "first": Stop[0]' in stderr
+        assert 'hook "second": SessionStart[0]' in stderr
+
+    def test_silent_when_reinstall_replaces_our_own_broken_block(self, settings_file, monkeypatch, capsys):
+        broken = {_ac.HOOK_NAME: {"Stop": [_GROUP]}}
+        _, stderr = self._install_beside(settings_file, monkeypatch, capsys, broken)
+
+        assert stderr == ""
+
+
 # ---------------------------------------------------------------------------
 # Uninstall removes our key; deletes file if it was the only key
 # ---------------------------------------------------------------------------

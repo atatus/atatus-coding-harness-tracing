@@ -79,6 +79,87 @@ def _write_settings(data: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _handler_problems(handler: object, where: str) -> list[str]:
+    if handler is None:
+        return [f'{where} has no "command"']
+    if not isinstance(handler, dict):
+        return [f"{where} is not an object"]
+
+    kind = handler.get("type") or "command"
+    if kind not in ("command", "prompt"):
+        return [f"{where} has unsupported type {json.dumps(kind)}"]
+
+    problems = []
+    command = handler.get("command")
+    if kind == "command" and not (isinstance(command, str) and command):
+        problems.append(f'{where} has no "command"')
+    for key in ("prompt", "model") if kind == "command" else ("command",):
+        if handler.get(key):
+            problems.append(f'{where} is a {kind} hook, so it cannot have "{key}"')
+    timeout = handler.get("timeout")
+    if timeout is not None and type(timeout) is not int:
+        problems.append(f'{where} has a "timeout" that is not a whole number')
+    return problems
+
+
+def _group_problems(group: object, where: str) -> list[str]:
+    if group is None:
+        return []
+    if not isinstance(group, dict):
+        return [f"{where} is not an object"]
+
+    problems = []
+    if not isinstance(group.get("matcher"), (str, type(None))):
+        problems.append(f'{where} has a "matcher" that is not text')
+    handlers = group.get("hooks")
+    if handlers is None:
+        return problems
+    if not isinstance(handlers, list):
+        return problems + [f'{where} has a "hooks" value that is not a list']
+    for i, handler in enumerate(handlers):
+        problems += _handler_problems(handler, f"{where}.hooks[{i}]")
+    return problems
+
+
+def _hook_problems(name: str, spec: object) -> list[str]:
+    where = f'hook "{name}"'
+    if spec is None:
+        return []
+    if not isinstance(spec, dict):
+        return [f"{where} is not an object"]
+
+    problems = []
+    if not isinstance(spec.get("enabled"), (bool, type(None))):
+        problems.append(f"{where}: enabled is not true or false")
+    for event in _c.FLAT_EVENTS + _c.GROUPED_EVENTS:
+        entries = spec.get(event)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            problems.append(f"{where}: {event} is not a list")
+            continue
+        for i, entry in enumerate(entries):
+            at = f"{where}: {event}[{i}]"
+            if event in _c.GROUPED_EVENTS:
+                problems += _group_problems(entry, at)
+            elif isinstance(entry, dict) and "hooks" in entry and not entry.get("command"):
+                problems.append(f'{at} must be {{"type": "command", "command": "..."}}, without a "hooks" wrapper')
+            else:
+                problems += _handler_problems(entry, at)
+    return problems
+
+
+def _warn_if_file_will_be_skipped(data: dict) -> None:
+    """Warn about invalid hooks: Antigravity skips the whole file, ours included, when any one is."""
+    problems = [problem for name, spec in data.items() for problem in _hook_problems(name, spec)]
+    if not problems:
+        return
+    _err(
+        f"Warning: Antigravity will skip {_settings_file()}, so tracing will not run until you fix:\n  "
+        + "\n  ".join(problems)
+    )
+
+
 def _install_hooks() -> None:
     """Write/merge our hook entries into ~/.gemini/config/hooks.json.
 
@@ -104,6 +185,7 @@ def _install_hooks() -> None:
     }
 
     _write_settings(data)
+    _warn_if_file_will_be_skipped(data)
 
 
 def _uninstall_hooks() -> None:

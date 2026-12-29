@@ -41,5 +41,8 @@ EVENTS: dict[str, str] = {
     "Stop": "atatus-hook-antigravity-stop",
 }
 
+FLAT_EVENTS = ("SessionStart", "PreInvocation", "PostInvocation", "Stop")
+GROUPED_EVENTS = ("PreToolUse", "PostToolUse")
+
 # Default per-hook timeout in seconds (Antigravity's unit; default is 30).
 HOOK_TIMEOUT_SECONDS = 30
