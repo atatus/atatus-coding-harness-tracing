@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Antigravity tracing harness installer.
 
-Handles install and uninstall for Antigravity CLI tracing hooks. Antigravity
-uses ``~/.gemini/config/hooks.json`` (a separate file from Gemini's
-``~/.gemini/settings.json``). The schema is *inverted* relative to Gemini:
-the top level maps ``hookName -> { event -> [handlers] }``, and the per-event
-value is a flat list of handler dicts (no matcher wrapper). The ``timeout``
-field is in **seconds**, not milliseconds.
+Hooks are installed as an Antigravity plugin of our own, in
+``~/.gemini/config/plugins/atatus-tracing/``. The hooks schema is *inverted*
+relative to Gemini: the top level maps ``hookName -> { event -> [handlers] }``,
+and the per-event value is a flat list of handler dicts (no matcher wrapper).
+The ``timeout`` field is in **seconds**, not milliseconds.
 
 Usage (called by the shell router):
     python tracing/antigravity/install.py install
@@ -18,6 +17,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from pathlib import Path
 
 from core.setup import configure_harness, dry_run
 from core.setup import err as _err
@@ -29,151 +29,51 @@ from tracing.antigravity import constants as _c
 # ---------------------------------------------------------------------------
 
 
-def _settings_file():
-    """Return the current SETTINGS_FILE path (re-read each call for testability)."""
-    return _c.SETTINGS_FILE
-
-
-def _settings_dir():
-    """Return the current SETTINGS_DIR path (re-read each call for testability)."""
-    return _c.SETTINGS_DIR
-
-
-def _read_settings() -> dict:
-    """Read hooks.json, returning empty dict on missing or empty files.
-
-    Raises ``SystemExit(1)`` on malformed JSON or permission errors so we
-    never silently overwrite a user file.
-    """
-    path = _settings_file()
-    if not path.is_file():
-        return {}
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        _err(f"Cannot read {path}: {exc}")
-        raise SystemExit(1)
-    if not text.strip():
-        info("hooks.json is empty, treating as {}")
-        return {}
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        _err(f"{path} contains invalid JSON; aborting. Please fix the file and retry.\n  {exc}")
-        raise SystemExit(1)
-    if not isinstance(data, dict):
-        _err(f"{path} does not contain a JSON object; aborting. Please fix the file and retry.")
-        raise SystemExit(1)
-    return data
-
-
-def _write_settings(data: dict) -> None:
-    """Write *data* as pretty-printed JSON to hooks.json."""
-    path = _settings_file()
+def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
-# Install / uninstall hooks in hooks.json
+# Install / uninstall hooks
 # ---------------------------------------------------------------------------
 
 
-def _handler_problems(handler: object, where: str) -> list[str]:
-    if handler is None:
-        return [f'{where} has no "command"']
-    if not isinstance(handler, dict):
-        return [f"{where} is not an object"]
+def _remove_shared_entry() -> bool:
+    """Remove the entry older versions wrote to the shared hooks.json.
 
-    kind = handler.get("type") or "command"
-    if kind not in ("command", "prompt"):
-        return [f"{where} has unsupported type {json.dumps(kind)}"]
+    Returns False when the entry may still be there. A file that cannot be
+    parsed is never rewritten, and is only a problem when it mentions us.
+    """
+    path = _c.SETTINGS_FILE
+    if not path.is_file():
+        return True
 
-    problems = []
-    command = handler.get("command")
-    if kind == "command" and not (isinstance(command, str) and command):
-        problems.append(f'{where} has no "command"')
-    for key in ("prompt", "model") if kind == "command" else ("command",):
-        if handler.get(key):
-            problems.append(f'{where} is a {kind} hook, so it cannot have "{key}"')
-    timeout = handler.get("timeout")
-    if timeout is not None and type(timeout) is not int:
-        problems.append(f'{where} has a "timeout" that is not a whole number')
-    return problems
-
-
-def _group_problems(group: object, where: str) -> list[str]:
-    if group is None:
-        return []
-    if not isinstance(group, dict):
-        return [f"{where} is not an object"]
-
-    problems = []
-    if not isinstance(group.get("matcher"), (str, type(None))):
-        problems.append(f'{where} has a "matcher" that is not text')
-    handlers = group.get("hooks")
-    if handlers is None:
-        return problems
-    if not isinstance(handlers, list):
-        return problems + [f'{where} has a "hooks" value that is not a list']
-    for i, handler in enumerate(handlers):
-        problems += _handler_problems(handler, f"{where}.hooks[{i}]")
-    return problems
-
-
-def _hook_problems(name: str, spec: object) -> list[str]:
-    where = f'hook "{name}"'
-    if spec is None:
-        return []
-    if not isinstance(spec, dict):
-        return [f"{where} is not an object"]
-
-    problems = []
-    if not isinstance(spec.get("enabled"), (bool, type(None))):
-        problems.append(f"{where}: enabled is not true or false")
-    for event in _c.FLAT_EVENTS + _c.GROUPED_EVENTS:
-        entries = spec.get(event)
-        if entries is None:
-            continue
-        if not isinstance(entries, list):
-            problems.append(f"{where}: {event} is not a list")
-            continue
-        for i, entry in enumerate(entries):
-            at = f"{where}: {event}[{i}]"
-            if event in _c.GROUPED_EVENTS:
-                problems += _group_problems(entry, at)
-            elif isinstance(entry, dict) and "hooks" in entry and not entry.get("command"):
-                problems.append(f'{at} must be {{"type": "command", "command": "..."}}, without a "hooks" wrapper')
-            else:
-                problems += _handler_problems(entry, at)
-    return problems
-
-
-def _warn_if_file_will_be_skipped(data: dict) -> None:
-    """Warn about invalid hooks: Antigravity skips the whole file, ours included, when any one is."""
-    problems = [problem for name, spec in data.items() for problem in _hook_problems(name, spec)]
-    if not problems:
-        return
-    _err(
-        f"Warning: Antigravity will skip {_settings_file()}, so tracing will not run until you fix:\n  "
-        + "\n  ".join(problems)
-    )
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        if _c.HOOK_NAME not in text:
+            return True
+        data = json.loads(text)
+        if not isinstance(data, dict) or _c.HOOK_NAME not in data:
+            return True
+        del data[_c.HOOK_NAME]
+        if data:
+            _write_json(path, data)
+        else:
+            path.unlink()
+    except (OSError, ValueError) as exc:
+        _err(f'Could not remove the old "{_c.HOOK_NAME}" entry from {path}. Please remove it by hand.\n  {exc}')
+        return False
+    return True
 
 
 def _install_hooks() -> None:
-    """Write/merge our hook entries into ~/.gemini/config/hooks.json.
-
-    Antigravity's schema puts the hook name at the top level and maps it to
-    a dict of ``event -> [handlers]``. We replace our whole ``HOOK_NAME``
-    block on install so re-install is idempotent and all other top-level
-    keys are preserved.
-    """
+    """Write our plugin folder, then remove the entry older versions left in the shared file."""
     if dry_run():
-        info(f"would write Antigravity hooks to {_settings_file()}")
+        info(f"would write Antigravity hooks to {_c.PLUGIN_HOOKS_FILE}")
         return
 
-    data = _read_settings()
-    data[_c.HOOK_NAME] = {
+    hooks = {
         event: [
             {
                 "type": "command",
@@ -183,28 +83,29 @@ def _install_hooks() -> None:
         ]
         for event, entry_point in _c.EVENTS.items()
     }
-
-    _write_settings(data)
-    _warn_if_file_will_be_skipped(data)
+    _write_json(_c.PLUGIN_HOOKS_FILE, {_c.HOOK_NAME: hooks})
+    _write_json(
+        _c.PLUGIN_MANIFEST_FILE,
+        {"name": _c.HOOK_NAME, "description": "Sends Antigravity sessions to Atatus."},
+    )
+    _remove_shared_entry()
 
 
 def _uninstall_hooks() -> None:
-    """Remove our hook entries from ~/.gemini/config/hooks.json."""
-    path = _settings_file()
-    if not path.is_file():
-        return
-
+    """Remove our plugin folder and any entry an older version left in the shared file."""
     if dry_run():
-        info(f"would remove Antigravity hooks from {path}")
+        info(f"would remove Antigravity hooks from {_c.PLUGIN_HOOKS_FILE} and {_c.SETTINGS_FILE}")
         return
 
-    data = _read_settings()
-    data.pop(_c.HOOK_NAME, None)
+    for path in (_c.PLUGIN_MANIFEST_FILE, _c.PLUGIN_HOOKS_FILE):
+        if path.is_file():
+            path.unlink()
+    plugin_dir = _c.PLUGIN_HOOKS_FILE.parent
+    if plugin_dir.is_dir() and not any(plugin_dir.iterdir()):
+        plugin_dir.rmdir()
 
-    if not data:
-        path.unlink()
-    else:
-        _write_settings(data)
+    if not _remove_shared_entry():
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------

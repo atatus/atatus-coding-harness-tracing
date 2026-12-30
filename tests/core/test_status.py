@@ -274,3 +274,16 @@ class TestRegistrationTableCoverage:
     def test_each_mapping_resolves_to_at_least_one_path(self):
         for harness in status._REGISTRATION:
             assert status._registration_paths(harness), f"{harness} resolved no registration path"
+
+    @pytest.mark.parametrize("constant", ["PLUGIN_HOOKS_FILE", "SETTINGS_FILE"])
+    def test_antigravity_is_registered_from_the_plugin_or_the_older_shared_file(self, tmp_path, monkeypatch, constant):
+        from tracing.antigravity import constants
+
+        monkeypatch.setattr(status, "INSTALL_DIR", tmp_path / "harness")
+        monkeypatch.setattr(constants, "PLUGIN_HOOKS_FILE", tmp_path / "plugin-hooks.json")
+        monkeypatch.setattr(constants, "SETTINGS_FILE", tmp_path / "shared-hooks.json")
+        assert status._registration_state("antigravity")[0] is False
+
+        _register(getattr(constants, constant), tmp_path / "harness")
+
+        assert status._registration_state("antigravity") == (True, str(getattr(constants, constant)))

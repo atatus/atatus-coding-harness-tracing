@@ -6,7 +6,7 @@ This harness is **transcript-driven**: Antigravity hooks are control-plane trigg
 
 ## Setup
 
-The installer prompts for a project name and your Atatus license key (and offers to keep what is already there when you re-run it), writes credentials to `~/.atatus/harness/config.json`, and registers hooks under the top-level `atatus-tracing` key in `~/.gemini/config/hooks.json` (Antigravity's global hooks file — distinct from Gemini's `~/.gemini/settings.json`).
+The installer prompts for a project name and your Atatus license key (and offers to keep what is already there when you re-run it), writes credentials to `~/.atatus/harness/config.json`, and registers hooks as an Antigravity plugin in `~/.gemini/config/plugins/atatus-tracing/`. The shared `~/.gemini/config/hooks.json` is not used, because Antigravity skips that whole file when any tool's entry in it is invalid. Updating an older install moves the hooks and removes the old `atatus-tracing` entry from the shared file.
 
 Pass `--with-skills` to also symlink the `manage-antigravity-tracing` skill into the current directory's `.agents/skills/` so coding agents in this workspace can help manage Antigravity tracing configuration.
 
@@ -84,7 +84,7 @@ install.bat uninstall antigravity
 | Harness key | `antigravity` |
 | Project name | `antigravity` |
 | Atatus endpoint | set by the installer |
-| Hook config file | `~/.gemini/config/hooks.json` |
+| Hook config file | `~/.gemini/config/plugins/atatus-tracing/hooks.json` |
 | Hook events registered | `PreInvocation`, `Stop` |
 | State directory | `~/.atatus/harness/state/antigravity/` |
 | Log file | `~/.atatus/harness/logs/antigravity.log` |

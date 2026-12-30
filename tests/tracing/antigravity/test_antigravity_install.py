@@ -2,7 +2,7 @@
 
 Mirrors tests/tracing/gemini/test_install_gemini.py but accounts for Antigravity's
 inverted schema (top-level hook name -> { event -> [handlers] }), the seconds
-timeout unit, and the dedicated hooks.json file path.
+timeout unit, and hooks living in a plugin folder of their own.
 """
 
 from __future__ import annotations
@@ -104,10 +104,13 @@ def cwd_tmp(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config_mod, "CONFIG_FILE", str(tmp_path / ".atatus" / "harness" / "config.json"))
 
-    # Redirect Antigravity hooks file to temp dir
+    # Redirect both Antigravity hooks files to temp dir
     antigravity_settings_dir = tmp_path / ".gemini" / "config"
     monkeypatch.setattr(_ac, "SETTINGS_DIR", antigravity_settings_dir)
     monkeypatch.setattr(_ac, "SETTINGS_FILE", antigravity_settings_dir / "hooks.json")
+    plugin_dir = antigravity_settings_dir / "plugins" / "atatus-tracing"
+    monkeypatch.setattr(_ac, "PLUGIN_MANIFEST_FILE", plugin_dir / "plugin.json")
+    monkeypatch.setattr(_ac, "PLUGIN_HOOKS_FILE", plugin_dir / "hooks.json")
 
     # Mock venv_bin so commands are deterministic and don't depend on a real venv
     def _fake_venv_bin(name):
@@ -120,8 +123,15 @@ def cwd_tmp(tmp_path, monkeypatch):
 
 @pytest.fixture
 def settings_file(cwd_tmp):
-    """Return the path to the redirected Antigravity hooks.json."""
+    """Return the path to the redirected hooks.json that Antigravity shares between tools."""
+    _ac.SETTINGS_FILE.parent.mkdir(parents=True)
     return _ac.SETTINGS_FILE
+
+
+@pytest.fixture
+def plugin_hooks(cwd_tmp):
+    """Return the path to the redirected hooks.json inside our own plugin folder."""
+    return _ac.PLUGIN_HOOKS_FILE
 
 
 # ---------------------------------------------------------------------------
@@ -132,32 +142,43 @@ def settings_file(cwd_tmp):
 class TestInstallFreshStructure:
     """A fresh install writes the inverted hooks.json schema correctly."""
 
-    def test_hooks_file_created(self, settings_file, monkeypatch):
+    def test_hooks_file_created(self, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
-        assert settings_file.is_file()
+        assert plugin_hooks.is_file()
 
-    def test_top_level_contains_atatus_tracing(self, settings_file, monkeypatch):
+    def test_manifest_marks_the_folder_as_a_plugin(self, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
-        data = json.loads(settings_file.read_text())
+        manifest = json.loads((plugin_hooks.parent / "plugin.json").read_text())
+        assert manifest["name"] == "atatus-tracing"
+
+    def test_shared_hooks_file_is_not_created(self, settings_file, monkeypatch):
+        _mock_prompts(monkeypatch)
+        install()
+        assert not settings_file.exists()
+
+    def test_top_level_contains_atatus_tracing(self, plugin_hooks, monkeypatch):
+        _mock_prompts(monkeypatch)
+        install()
+        data = json.loads(plugin_hooks.read_text())
         assert _ac.HOOK_NAME in data
         assert _ac.HOOK_NAME == "atatus-tracing"
 
-    def test_atatus_tracing_has_both_events(self, settings_file, monkeypatch):
+    def test_atatus_tracing_has_both_events(self, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
-        data = json.loads(settings_file.read_text())
+        data = json.loads(plugin_hooks.read_text())
         block = data[_ac.HOOK_NAME]
         assert set(block.keys()) == set(_ac.EVENTS.keys())
         assert "PreInvocation" in block
         assert "Stop" in block
 
-    def test_each_event_is_flat_handler_list(self, settings_file, monkeypatch):
+    def test_each_event_is_flat_handler_list(self, plugin_hooks, monkeypatch):
         """Each event's value is a flat list of handler dicts — no matcher wrapper."""
         _mock_prompts(monkeypatch)
         install()
-        data = json.loads(settings_file.read_text())
+        data = json.loads(plugin_hooks.read_text())
         for event, entry_point in _ac.EVENTS.items():
             handlers = data[_ac.HOOK_NAME][event]
             assert isinstance(handlers, list)
@@ -169,30 +190,30 @@ class TestInstallFreshStructure:
             assert h["type"] == "command"
             assert entry_point in h["command"]
 
-    def test_timeout_is_30_seconds_int(self, settings_file, monkeypatch):
+    def test_timeout_is_30_seconds_int(self, plugin_hooks, monkeypatch):
         """Timeout MUST be 30 (seconds), never 30000 (ms)."""
         _mock_prompts(monkeypatch)
         install()
-        data = json.loads(settings_file.read_text())
+        data = json.loads(plugin_hooks.read_text())
         for event in _ac.EVENTS:
             handler = data[_ac.HOOK_NAME][event][0]
             assert handler["timeout"] == 30
             assert handler["timeout"] == _ac.HOOK_TIMEOUT_SECONDS
             assert isinstance(handler["timeout"], int)
 
-    def test_command_uses_venv_bin(self, cwd_tmp, settings_file, monkeypatch):
+    def test_command_uses_venv_bin(self, cwd_tmp, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
-        data = json.loads(settings_file.read_text())
+        data = json.loads(plugin_hooks.read_text())
         for event, entry_point in _ac.EVENTS.items():
             cmd = data[_ac.HOOK_NAME][event][0]["command"]
             assert "venv" in cmd
             assert cmd.endswith(entry_point)
 
-    def test_pretty_printed_with_trailing_newline(self, settings_file, monkeypatch):
+    def test_pretty_printed_with_trailing_newline(self, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
-        text = settings_file.read_text()
+        text = plugin_hooks.read_text()
         assert "\n  " in text or "\n    " in text
         assert text.endswith("\n")
 
@@ -205,270 +226,147 @@ class TestInstallFreshStructure:
 class TestIdempotent:
     """Running install twice yields a single atatus-tracing block."""
 
-    def test_no_duplicate_block(self, settings_file, monkeypatch):
+    def test_no_duplicate_block(self, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
         install()
-        data = json.loads(settings_file.read_text())
+        data = json.loads(plugin_hooks.read_text())
         # Only one atatus-tracing block, with each event present exactly once
         assert _ac.HOOK_NAME in data
         for event in _ac.EVENTS:
             handlers = data[_ac.HOOK_NAME][event]
             assert len(handlers) == 1
 
-    def test_event_set_unchanged_after_reinstall(self, settings_file, monkeypatch):
+    def test_event_set_unchanged_after_reinstall(self, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
         install()
-        data = json.loads(settings_file.read_text())
+        data = json.loads(plugin_hooks.read_text())
         assert set(data[_ac.HOOK_NAME].keys()) == set(_ac.EVENTS.keys())
 
 
-# ---------------------------------------------------------------------------
-# Foreign top-level keys are preserved across install and uninstall
-# ---------------------------------------------------------------------------
+_OURS = {"Stop": [{"type": "command", "command": "/old/venv/bin/atatus-hook-antigravity-stop", "timeout": 30}]}
+_VALID = {"other": {"Stop": [{"type": "command", "command": "/usr/bin/foo"}]}}
+_WRAPPED_STOP = {"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "/usr/bin/foo"}]}]}}
 
 
-class TestForeignKeysPreserved:
-    """A pre-existing foreign top-level key survives install and uninstall."""
-
-    def test_foreign_key_preserved_on_install(self, settings_file, monkeypatch):
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        existing = {"my-hook": {"PreInvocation": [{"type": "command", "command": "/usr/bin/foo", "timeout": 10}]}}
-        settings_file.write_text(json.dumps(existing, indent=2) + "\n")
-
-        _mock_prompts(monkeypatch)
-        install()
-
-        data = json.loads(settings_file.read_text())
-        assert "my-hook" in data
-        assert data["my-hook"] == existing["my-hook"]
-        assert _ac.HOOK_NAME in data
-
-    def test_foreign_key_preserved_on_uninstall(self, settings_file, monkeypatch):
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        existing = {"my-hook": {"PreInvocation": [{"type": "command", "command": "/usr/bin/foo", "timeout": 10}]}}
-        settings_file.write_text(json.dumps(existing, indent=2) + "\n")
-
-        _mock_prompts(monkeypatch)
-        install()
-        uninstall()
-
-        # File should still exist with the foreign key intact
-        assert settings_file.is_file()
-        data = json.loads(settings_file.read_text())
-        assert "my-hook" in data
-        assert data["my-hook"] == existing["my-hook"]
-        assert _ac.HOOK_NAME not in data
-
-
-_HANDLER = {"type": "command", "command": "/usr/bin/foo"}
-_GROUP = {"matcher": "", "hooks": [_HANDLER]}
-
-
-class TestInvalidForeignHookWarning:
-    """Expected verdicts were taken from `agy plugin validate` on 1.4.10 and 1.6.4."""
-
-    def _install_beside(self, settings_file, monkeypatch, capsys, foreign):
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        settings_file.write_text(json.dumps(foreign))
-        _mock_prompts(monkeypatch)
-        install()
-        return json.loads(settings_file.read_text()), capsys.readouterr().err
+class TestSharedHooksFileOnInstall:
+    """Older versions wrote our entry to the shared file; a leftover would trace every turn twice."""
 
     @pytest.mark.parametrize(
-        "foreign, location",
-        [
-            ({"hooks": {"PreToolUse": [_GROUP], "Stop": [_GROUP]}}, 'hook "hooks": Stop[0]'),
-            ({"other": {"SessionStart": [_GROUP]}}, 'hook "other": SessionStart[0]'),
-            ({"other": {"PreInvocation": [_GROUP]}}, 'hook "other": PreInvocation[0]'),
-            ({"other": {"PostInvocation": [_HANDLER, _GROUP]}}, 'hook "other": PostInvocation[1]'),
-            ({"other": {"enabled": False, "Stop": [_GROUP]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": [{"type": "command", "command": ""}]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": [{"type": "command", "command": 5}]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": ["/usr/bin/foo"]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": [None]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": _HANDLER}}, 'hook "other": Stop'),
-            ({"other": {"Stop": [{"type": "http", "url": "http://localhost"}]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": [{**_HANDLER, "model": "fast"}]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": [{**_HANDLER, "prompt": "check"}]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": [{**_HANDLER, "type": "prompt"}]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": [{**_HANDLER, "timeout": "30"}]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": [{**_HANDLER, "timeout": 30.0}]}}, 'hook "other": Stop[0]'),
-            ({"other": {"Stop": [{**_HANDLER, "timeout": True}]}}, 'hook "other": Stop[0]'),
-            ({"other": {"PreToolUse": [{"hooks": [{"type": "command"}]}]}}, 'hook "other": PreToolUse[0].hooks[0]'),
-            ({"other": {"PostToolUse": [{"hooks": _HANDLER}]}}, 'hook "other": PostToolUse[0]'),
-            ({"other": {"PreToolUse": [{**_GROUP, "matcher": 1}]}}, 'hook "other": PreToolUse[0]'),
-            ({"other": {"PreToolUse": ["/usr/bin/foo"]}}, 'hook "other": PreToolUse[0]'),
-            ({"other": {"enabled": "yes", "Stop": [_HANDLER]}}, 'hook "other": enabled'),
-            ({"$schema": "https://example.com/hooks.json"}, 'hook "$schema"'),
-            ({"version": 1}, 'hook "version"'),
-        ],
+        "content",
+        [json.dumps(_VALID), json.dumps(_WRAPPED_STOP), "{not json", '["not an object"]', "", '{"a": "\u00e9"}'],
     )
-    def test_warns_with_location_and_still_installs(self, settings_file, monkeypatch, capsys, foreign, location):
-        data, stderr = self._install_beside(settings_file, monkeypatch, capsys, foreign)
+    def test_file_without_our_entry_is_left_byte_for_byte(
+        self, settings_file, plugin_hooks, monkeypatch, capsys, content
+    ):
+        settings_file.write_bytes(content.encode("utf-8"))
+        _mock_prompts(monkeypatch)
+        install()
 
-        assert location in stderr
-        assert str(settings_file) in stderr
-        assert set(data.pop(_ac.HOOK_NAME)) == {"PreInvocation", "Stop"}
-        assert data == foreign
+        assert settings_file.read_bytes() == content.encode("utf-8")
+        assert plugin_hooks.is_file()
+        assert capsys.readouterr().err == ""
 
-    @pytest.mark.parametrize(
-        "foreign",
-        [
-            {"other": {"PreToolUse": [_GROUP], "PostToolUse": [_GROUP]}},
-            {"other": {"PreToolUse": [_HANDLER]}},
-            {"other": {"PreToolUse": [None, {"matcher": None, "hooks": None}]}},
-            {"other": {"SessionStart": [_HANDLER], "Stop": [_HANDLER]}},
-            {"other": {"Stop": [{"command": "/usr/bin/foo"}]}},
-            {"other": {"Stop": [{"type": None, "command": "/usr/bin/foo", "timeout": None}]}},
-            {"other": {"Stop": [{"type": "prompt", "prompt": "check", "model": "flash"}]}},
-            {"other": {"Stop": [{**_HANDLER, "unknown": 1}]}},
-            {"other": {"Stop": None, "PostInvocation": []}},
-            {"other": {"UserPromptSubmit": [_GROUP], "description": "text"}},
-            {"other": {"enabled": None, "Stop": [_HANDLER]}},
-            {"other": None, "empty": {}},
-        ],
-    )
-    def test_silent_when_antigravity_accepts_the_file(self, settings_file, monkeypatch, capsys, foreign):
-        _, stderr = self._install_beside(settings_file, monkeypatch, capsys, foreign)
+    @pytest.mark.parametrize("foreign", [_VALID, _WRAPPED_STOP])
+    def test_upgrade_moves_only_our_entry(self, settings_file, plugin_hooks, monkeypatch, foreign):
+        settings_file.write_text(json.dumps({**foreign, "atatus-tracing": _OURS}))
+        _mock_prompts(monkeypatch)
+        install()
 
-        assert stderr == ""
+        assert json.loads(settings_file.read_text()) == foreign
+        assert set(json.loads(plugin_hooks.read_text())["atatus-tracing"]) == {"PreInvocation", "Stop"}
 
-    def test_reports_every_invalid_hook(self, settings_file, monkeypatch, capsys):
-        foreign = {"first": {"Stop": [_GROUP]}, "second": {"SessionStart": [_GROUP]}}
-        _, stderr = self._install_beside(settings_file, monkeypatch, capsys, foreign)
+    def test_upgrade_deletes_the_shared_file_when_only_ours_was_in_it(self, settings_file, plugin_hooks, monkeypatch):
+        settings_file.write_text(json.dumps({"atatus-tracing": _OURS}))
+        _mock_prompts(monkeypatch)
+        install()
 
-        assert 'hook "first": Stop[0]' in stderr
-        assert 'hook "second": SessionStart[0]' in stderr
+        assert not settings_file.exists()
+        assert plugin_hooks.is_file()
 
-    def test_silent_when_reinstall_replaces_our_own_broken_block(self, settings_file, monkeypatch, capsys):
-        broken = {_ac.HOOK_NAME: {"Stop": [_GROUP]}}
-        _, stderr = self._install_beside(settings_file, monkeypatch, capsys, broken)
+    def test_upgrade_reads_a_file_saved_with_a_byte_order_mark(self, settings_file, monkeypatch):
+        settings_file.write_text(json.dumps({**_VALID, "atatus-tracing": _OURS}), encoding="utf-8-sig")
+        _mock_prompts(monkeypatch)
+        install()
 
-        assert stderr == ""
+        assert json.loads(settings_file.read_text(encoding="utf-8-sig")) == _VALID
 
+    def test_unremovable_old_entry_is_reported_and_tracing_still_installs(
+        self, settings_file, plugin_hooks, monkeypatch, capsys
+    ):
+        original = '{"atatus-tracing": {"Stop": [}'
+        settings_file.write_text(original)
+        _mock_prompts(monkeypatch)
+        install()
 
-# ---------------------------------------------------------------------------
-# Uninstall removes our key; deletes file if it was the only key
-# ---------------------------------------------------------------------------
+        assert settings_file.read_text() == original
+        assert plugin_hooks.is_file()
+        assert str(settings_file) in capsys.readouterr().err
+
+    def test_old_entry_survives_when_the_plugin_cannot_be_written(self, settings_file, monkeypatch):
+        original = json.dumps({"atatus-tracing": _OURS})
+        settings_file.write_text(original)
+        (settings_file.parent / "plugins").write_text("a file where the folder should be")
+        _mock_prompts(monkeypatch)
+
+        with pytest.raises(OSError):
+            install()
+
+        assert settings_file.read_text() == original
 
 
 class TestUninstall:
-    def test_uninstall_removes_only_atatus_tracing(self, settings_file, monkeypatch):
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        existing = {"other-hook": {"Stop": [{"type": "command", "command": "/usr/bin/bar", "timeout": 5}]}}
-        settings_file.write_text(json.dumps(existing, indent=2) + "\n")
-
+    def test_removes_the_plugin_folder(self, settings_file, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
         uninstall()
 
-        data = json.loads(settings_file.read_text())
-        assert _ac.HOOK_NAME not in data
-        assert data["other-hook"] == existing["other-hook"]
+        assert not plugin_hooks.parent.exists()
+        assert plugin_hooks.parent.parent.is_dir()
 
-    def test_uninstall_deletes_file_when_empty(self, settings_file, monkeypatch):
+    def test_keeps_files_someone_else_put_in_the_plugin_folder(self, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
+        (plugin_hooks.parent / "notes.txt").write_text("mine")
         uninstall()
-        assert not settings_file.is_file()
 
-    def test_uninstall_when_no_settings_file(self, cwd_tmp, monkeypatch):
+        assert [f.name for f in plugin_hooks.parent.iterdir()] == ["notes.txt"]
+
+    def test_removes_an_entry_left_by_an_older_version(self, settings_file, monkeypatch):
+        settings_file.write_text(json.dumps({**_VALID, "atatus-tracing": _OURS}))
         monkeypatch.setattr("sys.stdout", _fake_stdout())
-        assert not _ac.SETTINGS_FILE.is_file()
-        uninstall()  # should not raise
+        uninstall()
 
-    def test_uninstall_is_idempotent(self, settings_file, monkeypatch):
+        assert json.loads(settings_file.read_text()) == _VALID
+
+    @pytest.mark.parametrize("content", ["{not json", '"just a string"', json.dumps(_VALID)])
+    def test_ignores_a_shared_file_that_does_not_mention_us(self, settings_file, plugin_hooks, monkeypatch, content):
+        settings_file.write_text(content)
         _mock_prompts(monkeypatch)
         install()
         uninstall()
-        # Second uninstall should be a no-op, no exception
-        uninstall()
 
+        assert settings_file.read_text() == content
+        assert not plugin_hooks.exists()
 
-# ---------------------------------------------------------------------------
-# Malformed JSON aborts without overwriting
-# ---------------------------------------------------------------------------
-
-
-class TestMalformedJson:
-    def test_install_raises_systemexit_on_malformed(self, settings_file, monkeypatch):
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        original = "{this is not valid json!!!"
+    def test_fails_when_our_old_entry_cannot_be_removed(self, settings_file, plugin_hooks, monkeypatch):
+        original = '{"atatus-tracing": {"Stop": [}'
         settings_file.write_text(original)
-
         _mock_prompts(monkeypatch)
+        install()
 
-        with pytest.raises(SystemExit) as exc_info:
-            install()
-        assert exc_info.value.code == 1
-
-        # File must not be overwritten
-        assert settings_file.read_text() == original
-
-    def test_uninstall_raises_systemexit_on_malformed(self, settings_file, monkeypatch):
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        original = "{also not json"
-        settings_file.write_text(original)
-
-        monkeypatch.setattr("sys.stdout", _fake_stdout())
         with pytest.raises(SystemExit) as exc_info:
             uninstall()
+
         assert exc_info.value.code == 1
-
         assert settings_file.read_text() == original
+        assert not plugin_hooks.exists()
 
-
-# ---------------------------------------------------------------------------
-# Valid JSON that is not an object aborts without overwriting
-# ---------------------------------------------------------------------------
-
-
-class TestNonDictJson:
-    def test_install_raises_systemexit_on_non_dict(self, settings_file, monkeypatch):
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        original = '["valid json", "but not an object"]\n'
-        settings_file.write_text(original)
-
-        _mock_prompts(monkeypatch)
-
-        with pytest.raises(SystemExit) as exc_info:
-            install()
-        assert exc_info.value.code == 1
-
-        # File must not be overwritten
-        assert settings_file.read_text() == original
-
-    def test_uninstall_raises_systemexit_on_non_dict(self, settings_file, monkeypatch):
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        original = '"just a string"\n'
-        settings_file.write_text(original)
-
+    def test_uninstall_when_nothing_is_installed(self, cwd_tmp, monkeypatch):
         monkeypatch.setattr("sys.stdout", _fake_stdout())
-        with pytest.raises(SystemExit) as exc_info:
-            uninstall()
-        assert exc_info.value.code == 1
-
-        assert settings_file.read_text() == original
-
-
-# ---------------------------------------------------------------------------
-# Empty file is treated as {}
-# ---------------------------------------------------------------------------
-
-
-class TestEmptyHooksFile:
-    def test_empty_file_treated_as_empty_dict(self, settings_file, monkeypatch):
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        settings_file.write_text("")
-
-        _mock_prompts(monkeypatch)
-        install()
-
-        data = json.loads(settings_file.read_text())
-        assert _ac.HOOK_NAME in data
-        assert set(data[_ac.HOOK_NAME].keys()) == set(_ac.EVENTS.keys())
+        uninstall()
+        uninstall()
 
 
 # ---------------------------------------------------------------------------
@@ -477,22 +375,27 @@ class TestEmptyHooksFile:
 
 
 class TestDryRun:
-    def test_dry_run_no_hooks_file(self, settings_file, monkeypatch):
+    def test_dry_run_install_changes_nothing(self, settings_file, plugin_hooks, monkeypatch):
+        original = json.dumps({"atatus-tracing": _OURS})
+        settings_file.write_text(original)
         monkeypatch.setenv("ATATUS_DRY_RUN", "true")
         _mock_prompts(monkeypatch)
         install()
-        assert not settings_file.is_file()
 
-    def test_dry_run_uninstall_preserves(self, settings_file, monkeypatch):
+        assert settings_file.read_text() == original
+        assert not plugin_hooks.parent.exists()
+
+    def test_dry_run_uninstall_changes_nothing(self, settings_file, plugin_hooks, monkeypatch):
         _mock_prompts(monkeypatch)
         install()
-        original = settings_file.read_text()
+        original = json.dumps({"atatus-tracing": _OURS})
+        settings_file.write_text(original)
 
         monkeypatch.setenv("ATATUS_DRY_RUN", "true")
         uninstall()
 
-        assert settings_file.is_file()
         assert settings_file.read_text() == original
+        assert plugin_hooks.is_file()
 
 
 # ---------------------------------------------------------------------------

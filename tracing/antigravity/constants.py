@@ -1,10 +1,10 @@
 """Constants for the Antigravity tracing harness installer.
 
-Antigravity uses a single global hooks file at ``~/.gemini/config/hooks.json``
-(distinct from Gemini's ``~/.gemini/settings.json``). The schema is inverted
-relative to Gemini: the top level maps ``hookName -> { event -> [handlers] }``,
-so each installed hook block owns its own event-to-handlers map. We write our
-handlers under the ``atatus-tracing`` top-level key.
+Our hooks live in a plugin folder of our own under ``~/.gemini/config/plugins/``.
+Antigravity also has a ``~/.gemini/config/hooks.json`` that every tool shares, but
+it skips that whole file when any one entry is invalid, so another tool's mistake
+would switch tracing off. The schema is inverted relative to Gemini: the top level
+maps ``hookName -> { event -> [handlers] }``.
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ DISPLAY_NAME = "Antigravity"
 # No binary name — Antigravity ships as an IDE, not a command on PATH.
 HARNESS_HOME = ".gemini/antigravity-cli"
 
-# Antigravity's global customization dir. The hooks file lives here, NOT at
-# ~/.gemini/settings.json (which is Gemini's territory).
+# Antigravity's global customization dir. SETTINGS_FILE is the hooks file shared by
+# every tool; older versions wrote our entry there.
 SETTINGS_DIR = Path.home() / ".gemini" / "config"
 SETTINGS_FILE = SETTINGS_DIR / "hooks.json"
 
@@ -29,9 +29,11 @@ SETTINGS_FILE = SETTINGS_DIR / "hooks.json"
 # selected-model setting. Read-only for us — it belongs to a running process.
 CLI_DATA_DIR = Path.home() / ".gemini" / "antigravity-cli"
 
-# The top-level key we own inside hooks.json. Used by both install() (to write)
-# and uninstall() (to identify entries to remove).
+# Names both our plugin folder and our top-level key inside hooks.json.
 HOOK_NAME = "atatus-tracing"
+
+PLUGIN_MANIFEST_FILE = SETTINGS_DIR / "plugins" / HOOK_NAME / "plugin.json"
+PLUGIN_HOOKS_FILE = SETTINGS_DIR / "plugins" / HOOK_NAME / "hooks.json"
 
 # Map of Antigravity event name -> CLI entry-point script name. These entry-
 # point names are registered in pyproject.toml [project.scripts] in the
@@ -40,9 +42,6 @@ EVENTS: dict[str, str] = {
     "PreInvocation": "atatus-hook-antigravity-pre-invocation",
     "Stop": "atatus-hook-antigravity-stop",
 }
-
-FLAT_EVENTS = ("SessionStart", "PreInvocation", "PostInvocation", "Stop")
-GROUPED_EVENTS = ("PreToolUse", "PostToolUse")
 
 # Default per-hook timeout in seconds (Antigravity's unit; default is 30).
 HOOK_TIMEOUT_SECONDS = 30
