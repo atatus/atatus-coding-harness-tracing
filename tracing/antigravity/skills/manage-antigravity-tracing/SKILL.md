@@ -14,7 +14,7 @@ This harness is **transcript-driven**: Antigravity hooks are a control plane tha
 **This skill follows a decision tree workflow.** Start by asking the user where they are in the setup process:
 
 1. **Is the harness already installed?**
-   - Check `~/.gemini/config/hooks.json` for a top-level `"atatus-tracing"` key containing `PreInvocation` and `Stop` entries
+   - Check `~/.gemini/config/plugins/atatus-tracing/hooks.json` for a top-level `"atatus-tracing"` key containing `PreInvocation` and `Stop` entries
    - Check `~/.atatus/harness/config.json` for the `harnesses.antigravity` block
    - If both are present -> Jump to [Validate](#validate) or [Troubleshoot](#troubleshoot)
 
@@ -95,7 +95,7 @@ If the user has a custom OTLP endpoint, set it in `harnesses.antigravity.endpoin
 
 ### Activate Antigravity hooks
 
-Antigravity uses `~/.gemini/config/hooks.json` for hook registration (note: this is **not** `settings.json` like Gemini CLI). The schema is inverted vs. Gemini -- the top level maps **hook name -> { event -> handlers }**, and each event's value is a flat list of handler objects (no `matcher` wrapper). `timeout` is in **seconds**.
+The hooks are installed as an Antigravity plugin in `~/.gemini/config/plugins/atatus-tracing/` (`plugin.json` + `hooks.json`). Do not move them to the shared `~/.gemini/config/hooks.json`: Antigravity skips that whole file when any entry in it is invalid. The schema is inverted vs. Gemini -- the top level maps **hook name -> { event -> handlers }**, and each event's value is a flat list of handler objects (no `matcher` wrapper). `timeout` is in **seconds**.
 
 Install or reinstall via the installer:
 
@@ -109,13 +109,13 @@ To uninstall:
 ./install.sh uninstall antigravity
 ```
 
-The installer registers a top-level `"atatus-tracing"` block in `~/.gemini/config/hooks.json` with handlers for the `PreInvocation` and `Stop` events, each pointing at the absolute venv binary path (e.g., `~/.atatus/harness/venv/bin/atatus-hook-antigravity-stop`).
+The installer writes a top-level `"atatus-tracing"` block in `~/.gemini/config/plugins/atatus-tracing/hooks.json` with handlers for the `PreInvocation` and `Stop` events, each pointing at the absolute venv binary path (e.g., `~/.atatus/harness/venv/bin/atatus-hook-antigravity-stop`).
 
 ### Validate
 
 1. **Config exists**: Run `cat ~/.atatus/harness/config.json` to verify the config file exists and has correct backend credentials under `harnesses.antigravity`.
 2. **Atatus**: Run `curl -sf --connect-timeout 3 --max-time 5 <endpoint>/v1/traces >/dev/null` to check connectivity.
-3. **Hooks active**: Verify `~/.gemini/config/hooks.json` contains a top-level `"atatus-tracing"` entry with `PreInvocation` and `Stop` handler lists.
+3. **Hooks active**: Verify `~/.gemini/config/plugins/atatus-tracing/` contains `plugin.json` and `hooks.json`. With the CLI, `agy plugin list` should also show `atatus-tracing` as enabled.
 4. **Quick dry-run test** (optional):
    ```bash
    echo '{"conversationId":"test","workspacePaths":["/tmp"],"transcriptPath":"/tmp/transcript.jsonl"}' \
@@ -126,7 +126,7 @@ The installer registers a top-level `"atatus-tracing"` block in `~/.gemini/confi
 
 Tell the user:
 - Config saved to `~/.atatus/harness/config.json`
-- Antigravity hooks activated via `~/.gemini/config/hooks.json`
+- Antigravity hooks activated via the `atatus-tracing` plugin in `~/.gemini/config/plugins/`
 - Spans are sent directly to the backend from hooks -- no background process needed
 - After saving, open a new Antigravity session and traces will appear in the Atatus dashboard under the project name
 - Mention `ATATUS_DRY_RUN=true` to test without sending data (set as env var before launching Antigravity)
@@ -164,7 +164,8 @@ Common issues and fixes for Antigravity:
 | Problem | Fix |
 |---------|-----|
 | Traces not appearing | Verify config exists: `cat ~/.atatus/harness/config.json`. Check hook log: `tail -20 ~/.atatus/harness/logs/antigravity.log` |
-| Hooks not firing | Verify `~/.gemini/config/hooks.json` contains a top-level `"atatus-tracing"` block with `PreInvocation` and `Stop` entries pointing at absolute venv binary paths |
+| Hooks not firing | If `~/.gemini/config/plugins/atatus-tracing/hooks.json` is missing, run `./install.sh antigravity`. If `agy plugin list` shows `atatus-tracing` as disabled, run `agy plugin enable atatus-tracing` |
+| Every turn traced twice | Remove the old `"atatus-tracing"` entry from `~/.gemini/config/hooks.json` |
 | Agent loops or won't exit | Check that the Stop handler is printing exactly `{}` on stdout -- a stray `{"decision": "continue"}` will force re-entry. Inspect `~/.atatus/harness/logs/antigravity.log`. |
 | Config missing | Run `./install.sh antigravity` or create `~/.atatus/harness/config.json` manually (include `harnesses.antigravity` section) |
 | Endpoint unreachable | Verify connectivity: `curl -sf --connect-timeout 3 --max-time 5 <endpoint>/v1/traces` |

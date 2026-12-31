@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Antigravity tracing harness installer.
 
-Handles install and uninstall for Antigravity CLI tracing hooks. Antigravity
-uses ``~/.gemini/config/hooks.json`` (a separate file from Gemini's
-``~/.gemini/settings.json``). The schema is *inverted* relative to Gemini:
-the top level maps ``hookName -> { event -> [handlers] }``, and the per-event
-value is a flat list of handler dicts (no matcher wrapper). The ``timeout``
-field is in **seconds**, not milliseconds.
+Hooks are installed as an Antigravity plugin of our own, in
+``~/.gemini/config/plugins/atatus-tracing/``. The hooks schema is *inverted*
+relative to Gemini: the top level maps ``hookName -> { event -> [handlers] }``,
+and the per-event value is a flat list of handler dicts (no matcher wrapper).
+The ``timeout`` field is in **seconds**, not milliseconds.
 
 Usage (called by the shell router):
     python tracing/antigravity/install.py install
@@ -18,6 +17,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from pathlib import Path
 
 from core.setup import configure_harness, dry_run
 from core.setup import err as _err
@@ -29,70 +29,51 @@ from tracing.antigravity import constants as _c
 # ---------------------------------------------------------------------------
 
 
-def _settings_file():
-    """Return the current SETTINGS_FILE path (re-read each call for testability)."""
-    return _c.SETTINGS_FILE
-
-
-def _settings_dir():
-    """Return the current SETTINGS_DIR path (re-read each call for testability)."""
-    return _c.SETTINGS_DIR
-
-
-def _read_settings() -> dict:
-    """Read hooks.json, returning empty dict on missing or empty files.
-
-    Raises ``SystemExit(1)`` on malformed JSON or permission errors so we
-    never silently overwrite a user file.
-    """
-    path = _settings_file()
-    if not path.is_file():
-        return {}
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        _err(f"Cannot read {path}: {exc}")
-        raise SystemExit(1)
-    if not text.strip():
-        info("hooks.json is empty, treating as {}")
-        return {}
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        _err(f"{path} contains invalid JSON; aborting. Please fix the file and retry.\n  {exc}")
-        raise SystemExit(1)
-    if not isinstance(data, dict):
-        _err(f"{path} does not contain a JSON object; aborting. Please fix the file and retry.")
-        raise SystemExit(1)
-    return data
-
-
-def _write_settings(data: dict) -> None:
-    """Write *data* as pretty-printed JSON to hooks.json."""
-    path = _settings_file()
+def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
-# Install / uninstall hooks in hooks.json
+# Install / uninstall hooks
 # ---------------------------------------------------------------------------
 
 
-def _install_hooks() -> None:
-    """Write/merge our hook entries into ~/.gemini/config/hooks.json.
+def _remove_shared_entry() -> bool:
+    """Remove the entry older versions wrote to the shared hooks.json.
 
-    Antigravity's schema puts the hook name at the top level and maps it to
-    a dict of ``event -> [handlers]``. We replace our whole ``HOOK_NAME``
-    block on install so re-install is idempotent and all other top-level
-    keys are preserved.
+    Returns False when the entry may still be there. A file that cannot be
+    parsed is never rewritten, and is only a problem when it mentions us.
     """
+    path = _c.SETTINGS_FILE
+    if not path.is_file():
+        return True
+
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        if _c.HOOK_NAME not in text:
+            return True
+        data = json.loads(text)
+        if not isinstance(data, dict) or _c.HOOK_NAME not in data:
+            return True
+        del data[_c.HOOK_NAME]
+        if data:
+            _write_json(path, data)
+        else:
+            path.unlink()
+    except (OSError, ValueError) as exc:
+        _err(f'Could not remove the old "{_c.HOOK_NAME}" entry from {path}. Please remove it by hand.\n  {exc}')
+        return False
+    return True
+
+
+def _install_hooks() -> None:
+    """Write our plugin folder, then remove the entry older versions left in the shared file."""
     if dry_run():
-        info(f"would write Antigravity hooks to {_settings_file()}")
+        info(f"would write Antigravity hooks to {_c.PLUGIN_HOOKS_FILE}")
         return
 
-    data = _read_settings()
-    data[_c.HOOK_NAME] = {
+    hooks = {
         event: [
             {
                 "type": "command",
@@ -102,27 +83,29 @@ def _install_hooks() -> None:
         ]
         for event, entry_point in _c.EVENTS.items()
     }
-
-    _write_settings(data)
+    _write_json(_c.PLUGIN_HOOKS_FILE, {_c.HOOK_NAME: hooks})
+    _write_json(
+        _c.PLUGIN_MANIFEST_FILE,
+        {"name": _c.HOOK_NAME, "description": "Sends Antigravity sessions to Atatus."},
+    )
+    _remove_shared_entry()
 
 
 def _uninstall_hooks() -> None:
-    """Remove our hook entries from ~/.gemini/config/hooks.json."""
-    path = _settings_file()
-    if not path.is_file():
-        return
-
+    """Remove our plugin folder and any entry an older version left in the shared file."""
     if dry_run():
-        info(f"would remove Antigravity hooks from {path}")
+        info(f"would remove Antigravity hooks from {_c.PLUGIN_HOOKS_FILE} and {_c.SETTINGS_FILE}")
         return
 
-    data = _read_settings()
-    data.pop(_c.HOOK_NAME, None)
+    for path in (_c.PLUGIN_MANIFEST_FILE, _c.PLUGIN_HOOKS_FILE):
+        if path.is_file():
+            path.unlink()
+    plugin_dir = _c.PLUGIN_HOOKS_FILE.parent
+    if plugin_dir.is_dir() and not any(plugin_dir.iterdir()):
+        plugin_dir.rmdir()
 
-    if not data:
-        path.unlink()
-    else:
-        _write_settings(data)
+    if not _remove_shared_entry():
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------
